@@ -173,6 +173,7 @@ processingQueue.process(CONCURRENCY, async (job) => {
       total_parts: result.total_parts,
       sections: result.sections,
       original_dimensions: result.original_dimensions,
+      holes: result.holes,
       downloadAllUrl,
     };
 

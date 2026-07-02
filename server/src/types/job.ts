@@ -38,6 +38,14 @@ export interface ProcessingJobResult {
     y: number;
     z: number;
   };
+  // Alignment holes actually drilled (real size may be smaller than requested
+  // where walls are thin — size dowel pins from this, not the request).
+  holes?: Array<{
+    axis: 'x' | 'y' | 'z';
+    position: [number, number, number];
+    radius: number;
+    depth: number;
+  }>;
   error?: string;
   downloadAllUrl?: string;
 }

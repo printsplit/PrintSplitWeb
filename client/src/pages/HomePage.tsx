@@ -140,6 +140,10 @@ export function HomePage() {
     setSelectedFile(file);
     setMeshValidation(null);
     setLastResult(null);
+    // Manual cut positions were placed against the previous model's geometry;
+    // carrying them over puts cuts (and alignment holes) at meaningless planes.
+    setSplitMode('uniform');
+    setSplitPositions(null);
     setValidating(true);
     try {
       const validation = await validateSTLMesh(file);

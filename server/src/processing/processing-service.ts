@@ -37,6 +37,15 @@ export interface ProcessingResult {
     z: number;
   };
   original_dimensions?: any;
+  // Alignment holes actually drilled. Radii/depths can be smaller than the
+  // requested diameter/depth: thin walls get a shrunken dowel rather than none,
+  // so callers must read the real size here instead of assuming the request.
+  holes?: Array<{
+    axis: 'x' | 'y' | 'z';
+    position: [number, number, number];
+    radius: number;
+    depth: number;
+  }>;
   error?: string;
 }
 

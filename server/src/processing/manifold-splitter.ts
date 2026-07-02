@@ -41,7 +41,6 @@ export interface RepairResult {
 
 export class ManifoldSplitter {
   private manifold: ManifoldToplevel | null = null;
-  private geometryBoundsCache: Map<string, { min1: number; max1: number; min2: number; max2: number } | null> = new Map();
   private jobId?: string;
   private onProgress?: (percent: number, message: string) => void | Promise<void>;
   private shouldCancel?: () => boolean | Promise<boolean>;
@@ -296,82 +295,6 @@ export class ManifoldSplitter {
   }
 
   /**
-   * Check if a hole position would break through the model boundaries
-   * Returns true if the hole is safe to place, false if it would break through
-   */
-  private isHoleSafe(
-    position: { y?: number; z?: number; x?: number },
-    holeRadius: number,
-    actualBounds: { min1: number; max1: number; min2: number; max2: number },
-    axis: 'x' | 'y' | 'z'
-  ): boolean {
-    // Get the two perpendicular coordinates based on the cut axis
-    let pos1: number, pos2: number;
-    if (axis === 'x') {
-      pos1 = position.y!;
-      pos2 = position.z!;
-    } else if (axis === 'y') {
-      pos1 = position.x!;
-      pos2 = position.z!;
-    } else { // z
-      pos1 = position.x!;
-      pos2 = position.y!;
-    }
-
-    // Check if hole circle fits within bounds (with safety margin)
-    const safetyMargin = 0.2; // 0.2mm safety margin
-    const minSafeDistance = holeRadius + safetyMargin;
-
-    const distToMin1 = pos1 - actualBounds.min1;
-    const distToMax1 = actualBounds.max1 - pos1;
-    const distToMin2 = pos2 - actualBounds.min2;
-    const distToMax2 = actualBounds.max2 - pos2;
-
-    // All distances must be at least holeRadius + safety margin
-    return distToMin1 >= minSafeDistance &&
-           distToMax1 >= minSafeDistance &&
-           distToMin2 >= minSafeDistance &&
-           distToMax2 >= minSafeDistance;
-  }
-
-  /**
-   * Test if geometry exists at a specific position on the cut plane
-   */
-  private hasGeometryAtPosition(
-    manifold: any,
-    Manifold: any,
-    cutPosition: number,
-    axis: 'x' | 'y' | 'z',
-    pos1: number,
-    pos2: number,
-    sampleSize: number,
-    sliceThickness: number
-  ): boolean {
-    // Create a small test box at this position
-    let testBox;
-    if (axis === 'x') {
-      testBox = Manifold.cube([sliceThickness, sampleSize, sampleSize])
-        .translate([cutPosition - sliceThickness/2, pos1, pos2]);
-    } else if (axis === 'y') {
-      testBox = Manifold.cube([sampleSize, sliceThickness, sampleSize])
-        .translate([pos1, cutPosition - sliceThickness/2, pos2]);
-    } else { // z
-      testBox = Manifold.cube([sampleSize, sampleSize, sliceThickness])
-        .translate([pos1, pos2, cutPosition - sliceThickness/2]);
-    }
-
-    // Test if this box intersects the model
-    const intersection = manifold.intersect(testBox);
-    const hasGeometry = intersection.volume() > 0;
-
-    // Clean up
-    testBox.delete();
-    intersection.delete();
-
-    return hasGeometry;
-  }
-
-  /**
    * FAST placement: anchor dowel-hole candidates to the cross-section's
    * bounding box (corners + center, plus edge midpoints and 1/3 points for
    * denser modes). Cheap, but candidates that fall outside a non-rectangular
@@ -387,10 +310,19 @@ export class ManifoldSplitter {
     const width = bounds.max1 - bounds.min1;
     const height = bounds.max2 - bounds.min2;
 
-    if (width < edgeInset * 2 || height < edgeInset * 2) return positions;
-
     const c1 = (bounds.min1 + bounds.max1) / 2;
     const c2 = (bounds.min2 + bounds.max2) / 2;
+
+    // Too small for the inset pattern — fall back to one centred candidate and
+    // let the embed probe decide whether any dowel fits there. Returning zero
+    // candidates here meant narrow faces (legs, handles) got no alignment at
+    // all even when a centred hole fit fine.
+    if (width < edgeInset * 2 || height < edgeInset * 2) {
+      if (width > 0 && height > 0) {
+        positions.push({ c1, c2, label: 'center' });
+      }
+      return positions;
+    }
 
     // Always: 4 corners + center (sparse minimum)
     positions.push(
@@ -427,147 +359,6 @@ export class ManifoldSplitter {
   }
 
   /**
-   * Binary search to find the minimum bound where geometry starts
-   */
-  private binarySearchMin(
-    manifold: any,
-    Manifold: any,
-    cutPosition: number,
-    axis: 'x' | 'y' | 'z',
-    searchAxis: 1 | 2, // Which axis to search along
-    rangeMin: number,
-    rangeMax: number,
-    otherAxisCenter: number,
-    sampleSize: number,
-    sliceThickness: number
-  ): number {
-    let low = rangeMin;
-    let high = rangeMax;
-    let foundMin = rangeMax;
-
-    while (high - low > sampleSize) {
-      const mid = (low + high) / 2;
-
-      const pos1 = searchAxis === 1 ? mid : otherAxisCenter;
-      const pos2 = searchAxis === 2 ? mid : otherAxisCenter;
-
-      if (this.hasGeometryAtPosition(manifold, Manifold, cutPosition, axis, pos1, pos2, sampleSize, sliceThickness)) {
-        foundMin = mid;
-        high = mid; // Search lower half
-      } else {
-        low = mid; // Search upper half
-      }
-    }
-
-    return foundMin;
-  }
-
-  /**
-   * Binary search to find the maximum bound where geometry ends
-   */
-  private binarySearchMax(
-    manifold: any,
-    Manifold: any,
-    cutPosition: number,
-    axis: 'x' | 'y' | 'z',
-    searchAxis: 1 | 2,
-    rangeMin: number,
-    rangeMax: number,
-    otherAxisCenter: number,
-    sampleSize: number,
-    sliceThickness: number
-  ): number {
-    let low = rangeMin;
-    let high = rangeMax;
-    let foundMax = rangeMin;
-
-    while (high - low > sampleSize) {
-      const mid = (low + high) / 2;
-
-      const pos1 = searchAxis === 1 ? mid : otherAxisCenter;
-      const pos2 = searchAxis === 2 ? mid : otherAxisCenter;
-
-      if (this.hasGeometryAtPosition(manifold, Manifold, cutPosition, axis, pos1, pos2, sampleSize, sliceThickness)) {
-        foundMax = mid;
-        low = mid; // Search upper half
-      } else {
-        high = mid; // Search lower half
-      }
-    }
-
-    return foundMax;
-  }
-
-  /**
-   * Find the actual geometry bounds at a cut plane using binary search (O(log n) instead of O(n²))
-   */
-  private findGeometryBoundsAtCutPlane(
-    manifold: any,
-    Manifold: any,
-    cutPosition: number,
-    axis: 'x' | 'y' | 'z',
-    perpAxis1Range: [number, number],
-    perpAxis2Range: [number, number]
-  ): { min1: number; max1: number; min2: number; max2: number } | null {
-    const sampleSize = 2.0; // mm - size of test boxes for sampling
-    const sliceThickness = 0.1; // mm - thickness of the slice to test
-
-    const [rangeMin1, rangeMax1] = perpAxis1Range;
-    const [rangeMin2, rangeMax2] = perpAxis2Range;
-
-    // First, check if there's any geometry at the center
-    let center1 = (rangeMin1 + rangeMax1) / 2;
-    let center2 = (rangeMin2 + rangeMax2) / 2;
-
-    if (!this.hasGeometryAtPosition(manifold, Manifold, cutPosition, axis, center1, center2, sampleSize, sliceThickness)) {
-      // No geometry at center, do a quick coarse scan to find any geometry
-      const coarseSamples = 5;
-      const step1 = (rangeMax1 - rangeMin1) / coarseSamples;
-      const step2 = (rangeMax2 - rangeMin2) / coarseSamples;
-
-      let foundGeometry = false;
-      let foundPos1 = center1;
-      let foundPos2 = center2;
-
-      for (let i = 0; i <= coarseSamples && !foundGeometry; i++) {
-        for (let j = 0; j <= coarseSamples && !foundGeometry; j++) {
-          const testPos1 = rangeMin1 + i * step1;
-          const testPos2 = rangeMin2 + j * step2;
-
-          if (this.hasGeometryAtPosition(manifold, Manifold, cutPosition, axis, testPos1, testPos2, sampleSize, sliceThickness)) {
-            foundGeometry = true;
-            foundPos1 = testPos1;
-            foundPos2 = testPos2;
-          }
-        }
-      }
-
-      if (!foundGeometry) {
-        return null; // No geometry found at this cut plane
-      }
-
-      // Use found position as center for binary search
-      center1 = foundPos1;
-      center2 = foundPos2;
-    }
-
-    // Binary search for bounds in axis 1 direction, using center of axis 2
-    const min1 = this.binarySearchMin(manifold, Manifold, cutPosition, axis, 1, rangeMin1, center1, center2, sampleSize, sliceThickness);
-    const max1 = this.binarySearchMax(manifold, Manifold, cutPosition, axis, 1, center1, rangeMax1, center2, sampleSize, sliceThickness);
-
-    // Binary search for bounds in axis 2 direction, using center of axis 1
-    const min2 = this.binarySearchMin(manifold, Manifold, cutPosition, axis, 2, rangeMin2, center2, center1, sampleSize, sliceThickness);
-    const max2 = this.binarySearchMax(manifold, Manifold, cutPosition, axis, 2, center2, rangeMax2, center1, sampleSize, sliceThickness);
-
-    return {
-      min1: min1,
-      max1: max1 + sampleSize, // Add sample size for coverage
-      min2: min2,
-      max2: max2 + sampleSize
-    };
-  }
-
-  /**
    * Cross-section of the model at a cut plane, as a manifold CrossSection in a
    * native 2D frame, plus mappings to/from the face (c1,c2) coordinates used by
    * the hole loops. `slice` only cuts at Z, so X/Y cuts rotate the cut axis to
@@ -577,8 +368,8 @@ export class ManifoldSplitter {
    * Face coordinate convention: x-cut (c1,c2)=(y,z); y-cut (x,z); z-cut (x,y).
    * IMPORTANT: toFace and toNative MUST stay exact inverses of each other.
    *
-   * CONFIRMED MAPPING (validated against findGeometryBoundsAtCutPlane and the
-   * model's true face extents on helmet.stl, all three axes; round-trip OK):
+   * CONFIRMED MAPPING (validated against the model's true face extents on
+   * helmet.stl, all three axes; round-trip OK):
    *   z-cut: identity. native (n0,n1) = face (x,y); slice(cutPosition).
    *   x-cut: rotate [0, 90, 0]; slice(-cutPosition).
    *          native (n0,n1) = (z, y) -> face (c1,c2)=(y,z) via toFace=[n1,n0].
@@ -624,6 +415,53 @@ export class ManifoldSplitter {
       section,
       toFace: (n) => [n[0], n[1]],
       toNative: (c1, c2) => [c1, c2],
+    };
+  }
+
+  /**
+   * Exact material bounding box at a cut plane within one grid cell, measured
+   * on the 2D cross-section (one slice + a rectangle clip). Replaces the old
+   * 3D probe machinery, which quantized bounds to a 2mm sample grid (drifting
+   * hole candidates 1-2mm) and missed hollow shells whose walls fell between
+   * probes. Returns face (c1,c2) bounds, or null when the cell has no
+   * material at this plane.
+   */
+  private sliceBoundsInCell(
+    manifold: any,
+    Manifold: any,
+    CrossSection: any,
+    cutPosition: number,
+    axis: 'x' | 'y' | 'z',
+    cell: { min1: number; max1: number; min2: number; max2: number },
+  ): { min1: number; max1: number; min2: number; max2: number } | null {
+    const { section, toFace, toNative } = this.sliceCrossSection(
+      manifold, Manifold, CrossSection, cutPosition, axis);
+
+    // Cell rectangle in the native frame (mapping is axis-aligned, so map the
+    // corners and take min/max).
+    const corners = [
+      toNative(cell.min1, cell.min2), toNative(cell.min1, cell.max2),
+      toNative(cell.max1, cell.min2), toNative(cell.max1, cell.max2),
+    ];
+    const nminX = Math.min(...corners.map(c => c[0])), nmaxX = Math.max(...corners.map(c => c[0]));
+    const nminY = Math.min(...corners.map(c => c[1])), nmaxY = Math.max(...corners.map(c => c[1]));
+    const rect = CrossSection.square([nmaxX - nminX, nmaxY - nminY], false).translate([nminX, nminY]);
+
+    const clipped = section.intersect(rect);
+    section.delete();
+    rect.delete();
+
+    if (clipped.area() <= 1e-9) {
+      clipped.delete();
+      return null;
+    }
+    const b = clipped.bounds();
+    clipped.delete();
+    const [c1a, c2a] = toFace([b.min[0], b.min[1]]);
+    const [c1b, c2b] = toFace([b.max[0], b.max[1]]);
+    return {
+      min1: Math.min(c1a, c1b), max1: Math.max(c1a, c1b),
+      min2: Math.min(c2a, c2b), max2: Math.max(c2a, c2b),
     };
   }
 
@@ -1069,11 +907,83 @@ export class ManifoldSplitter {
     };
   }
 
+  // Break-through guard: a dowel must leave at least this much wall beyond its
+  // tip on each side, and a probe extending that far must be this embedded in
+  // the solid, or the dowel would punch out of a too-thin part.
+  private static readonly DOWEL_MARGIN = 0.7;
+  private static readonly EMBED_THRESHOLD = 0.96;
+  // Lateral clearance: probe a cylinder this much FATTER than the dowel.
+  // A dowel drilled along the cut axis sits in a curved wall; as the wall
+  // curves over the dowel's length the dowel can poke out through the wall
+  // FACE even when it is fully embedded along the axis (the poked sliver is
+  // a tiny volume fraction the thin axial probe misses). Requiring a fatter
+  // probe to stay embedded enforces real solid material all around the
+  // dowel over its whole length, catching this lateral break-out directly.
+  private static readonly LATERAL_MARGIN = 0.5;
+
+  /**
+   * For one candidate point, pick the LARGEST dowel radius (down to a floor)
+   * and deepest depth whose lateral-clearance probe (radius + LATERAL_MARGIN)
+   * stays embedded in `solid`. Thick walls keep the full-size dowel;
+   * thin/angled walls (e.g. a helmet brim) fall back to a smaller alignment
+   * hole instead of getting NONE — without ever breaking out, since the
+   * clearance margin is preserved at every radius. `place(r, len)` builds a
+   * cylinder oriented along the drill axis, centred on the cut point, so the
+   * same function makes both the probe and the final dowel.
+   */
+  private fitDowel(
+    solid: any,
+    sectionRadius: number,
+    place: (r: number, len: number) => any,
+    opts: { holeRadius: number; holeDepth: number },
+  ): { radius: number; depth: number } | null {
+    const dowelMargin = ManifoldSplitter.DOWEL_MARGIN;
+    const embedThreshold = ManifoldSplitter.EMBED_THRESHOLD;
+    const lateralMargin = ManifoldSplitter.LATERAL_MARGIN;
+    const radiusFloor = opts.holeRadius * 0.45;
+    // Sorted descending so "first fit wins" really is the largest dowel and the
+    // hopeless-check's last entry really is the smallest probe. Unsorted input
+    // happens whenever contour mode shrinks sectionRadius below holeRadius: the
+    // fixed radiusFloor (0.45*holeRadius) can exceed 0.55*sectionRadius.
+    const radii = [sectionRadius, sectionRadius * 0.78, sectionRadius * 0.55, radiusFloor]
+      .filter((r, i, a) => r > 1e-3 && r <= sectionRadius && a.indexOf(r) === i)
+      .sort((a, b) => b - a);
+    const depths = [opts.holeDepth, opts.holeDepth * (2 / 3), opts.holeDepth / 3];
+    // Cheap hopeless-check: every ladder probe contains the smallest one, so
+    // each misses at least as much ABSOLUTE volume as it does. If even the
+    // smallest probe is missing more material than the LARGEST probe is
+    // allowed to miss, no ladder entry can pass — skip the rest. Compare
+    // absolute missing volume, not the embed ratio: a small void is a large
+    // fraction of a small probe but negligible for the full-size dowel, and a
+    // ratio test here wrongly rejects candidates the full dowel fits.
+    {
+      const probe = place(radii[radii.length - 1] + lateralMargin, 2 * (depths[depths.length - 1] + dowelMargin));
+      const inside = probe.intersect(solid);
+      const missing = probe.volume() - inside.volume();
+      inside.delete();
+      probe.delete();
+      const largest = place(radii[0] + lateralMargin, 2 * (depths[0] + dowelMargin));
+      const allowedMissing = (1 - embedThreshold) * largest.volume();
+      largest.delete();
+      if (missing > allowedMissing) return null;
+    }
+    for (const r of radii) {
+      for (const d of depths) {
+        const probe = place(r + lateralMargin, 2 * (d + dowelMargin));
+        const inside = probe.intersect(solid);
+        const embedded = inside.volume() / probe.volume();
+        inside.delete();
+        probe.delete();
+        if (embedded >= embedThreshold) return { radius: r, depth: d };
+      }
+    }
+    return null;
+  }
+
   async splitSTL(options: ProcessingOptions): Promise<ProcessingResult> {
-    // Store progress + cancellation callbacks and clear cache
+    // Store progress + cancellation callbacks
     this.onProgress = options.onProgress;
     this.shouldCancel = options.shouldCancel;
-    this.geometryBoundsCache.clear();
 
     this.log('Starting Manifold STL splitting...');
     this.log('Options:', options);
@@ -1188,10 +1098,25 @@ export class ManifoldSplitter {
 
       if (options.splitPositions) {
         // Custom split positions mode
-        // Positions are offsets from the model's min bound (in mm), convert to absolute coordinates
-        const sortedX = [...options.splitPositions.x].sort((a, b) => a - b);
-        const sortedY = [...options.splitPositions.y].sort((a, b) => a - b);
-        const sortedZ = [...options.splitPositions.z].sort((a, b) => a - b);
+        // Positions are offsets from the model's min bound (in mm), convert to
+        // absolute coordinates. Offsets outside the model arrive in practice —
+        // the client persists manual positions across model changes — and
+        // duplicates make zero-width cells, so both are dropped (with a log)
+        // rather than building a non-monotonic boundary array that yields
+        // negative-size cutting boxes and phantom sections.
+        const sanitize = (positions: number[], size: number, axis: string) => {
+          const eps = 1e-6;
+          const valid = [...new Set(positions)]
+            .filter(p => p > eps && p < size - eps)
+            .sort((a, b) => a - b);
+          if (valid.length !== positions.length) {
+            this.log(`⚠ Ignored ${positions.length - valid.length} ${axis} split position(s) outside the model (0..${size.toFixed(1)}mm) or duplicated`);
+          }
+          return valid;
+        };
+        const sortedX = sanitize(options.splitPositions.x, modelSize[0], 'X');
+        const sortedY = sanitize(options.splitPositions.y, modelSize[1], 'Y');
+        const sortedZ = sanitize(options.splitPositions.z, modelSize[2], 'Z');
 
         xBoundaries = [bounds.min[0], ...sortedX.map(p => bounds.min[0] + p), bounds.max[0]];
         yBoundaries = [bounds.min[1], ...sortedY.map(p => bounds.min[1] + p), bounds.max[1]];
@@ -1222,62 +1147,14 @@ export class ManifoldSplitter {
       // Create alignment holes BEFORE cutting if enabled
       manifoldWithHoles = manifold; // Start with reference to original
 
+      // Every hole actually drilled, at its real (possibly shrunken) size —
+      // reported in the result so callers can size dowel pins to match.
+      const drilledHoles: NonNullable<ProcessingResult['holes']> = [];
+
       if (options.alignmentHoles?.enabled) {
         this.log('Creating alignment holes before cutting...');
         const holeRadius = (options.alignmentHoles.diameter || 1.8) / 2;
         const holeDepth = options.alignmentHoles.depth || 3;
-        // Break-through guard: a dowel must leave at least this much wall beyond its
-        // tip on each side, and a probe extending that far must be this embedded in
-        // the pristine mesh, or the dowel would punch out of a too-thin part.
-        const dowelMargin = 0.7;
-        const embedThreshold = 0.96;
-        // Lateral clearance: probe a cylinder this much FATTER than the dowel.
-        // A dowel drilled along the cut axis sits in a curved wall; as the wall
-        // curves over the dowel's length the dowel can poke out through the wall
-        // FACE even when it is fully embedded along the axis (the poked sliver is
-        // a tiny volume fraction the thin axial probe misses). Requiring a fatter
-        // probe to stay embedded enforces real solid material all around the
-        // dowel over its whole length, catching this lateral break-out directly.
-        const lateralMargin = 0.5;
-        const radiusFloor = holeRadius * 0.45;
-        // For one candidate point, pick the LARGEST dowel radius (down to a floor)
-        // and deepest depth whose lateral-clearance probe (radius + lateralMargin)
-        // stays embedded in the pristine mesh. Thick walls keep the full-size
-        // dowel; thin/angled walls (e.g. a helmet brim) fall back to a smaller
-        // alignment hole instead of getting NONE — without ever breaking out,
-        // since the clearance margin is preserved at every radius. `place(r, len)`
-        // builds a cylinder oriented along the drill axis, centred on the cut
-        // point, so the same closure makes both the probe and the final dowel.
-        const fitDowel = (
-          sectionRadius: number,
-          place: (r: number, len: number) => any,
-        ): { radius: number; depth: number } | null => {
-          const radii = [sectionRadius, sectionRadius * 0.78, sectionRadius * 0.55, radiusFloor]
-            .filter((r, i, a) => r > 1e-3 && r <= sectionRadius && a.indexOf(r) === i);
-          const depths = [holeDepth, holeDepth * (2 / 3), holeDepth / 3];
-          // Cheap hopeless-check: the smallest, shallowest dowel is the easiest to
-          // embed, so if even it pokes out, nothing larger fits — skip the rest.
-          // (A fatter or longer probe can only embed the same or less.)
-          {
-            const probe = place(radii[radii.length - 1] + lateralMargin, 2 * (depths[depths.length - 1] + dowelMargin));
-            const inside = probe.intersect(manifold);
-            const ok = inside.volume() / probe.volume() >= embedThreshold;
-            inside.delete();
-            probe.delete();
-            if (!ok) return null;
-          }
-          for (const r of radii) {
-            for (const d of depths) {
-              const probe = place(r + lateralMargin, 2 * (d + dowelMargin));
-              const inside = probe.intersect(manifold);
-              const embedded = inside.volume() / probe.volume();
-              inside.delete();
-              probe.delete();
-              if (embedded >= embedThreshold) return { radius: r, depth: d };
-            }
-          }
-          return null;
-        };
         const spacing = options.alignmentHoles.spacing || 'normal';
         // Intensive material-following placement vs. the fast bounding-box grid.
         const useAdaptiveHoles = options.alignmentHoles.adaptivePlacement === true;
@@ -1288,7 +1165,7 @@ export class ManifoldSplitter {
                            spacing === 'normal' ? 'corners + center + midpoints' :
                            'corners + center + midpoints + 1/3 points';
         this.log(`Strategic hole placement (${spacing}): ${spacingDesc}`);
-        this.log(`Break-through guard: ≥${holeDepth}mm/side + ${dowelMargin}mm wall, probe embed ≥${embedThreshold * 100}%`);
+        this.log(`Break-through guard: ≥${holeDepth}mm/side + ${ManifoldSplitter.DOWEL_MARGIN}mm wall, probe embed ≥${ManifoldSplitter.EMBED_THRESHOLD * 100}%`);
 
         // Calculate total cuts for progress tracking
         const totalCuts = (sections.x - 1) * sections.y * sections.z +
@@ -1316,50 +1193,32 @@ export class ManifoldSplitter {
               const zMin = zBoundaries[z];
               const zMax = zBoundaries[z + 1];
 
-              // Find actual geometry bounds at this cut plane within this section
-              console.log(`  Finding geometry bounds for X-cut ${i} section (${y}, ${z})...`);
-              const geometryBounds = this.findGeometryBoundsAtCutPlane(
-                manifoldWithHoles,
-                Manifold,
-                cutPosition,
-                'x',
-                [yMin, yMax],
-                [zMin, zMax]
-              );
-
-              // Grid mode needs material bounds; contour mode does not (it reads the
-              // slice directly), so only grid mode skips an empty section here.
+              // Both placement modes read the PRISTINE `manifold` (not
+              // `manifoldWithHoles`) so candidates land on the solid
+              // cross-section; fitDowel below validates against the live
+              // drilled solid so holes can never overlap each other.
+              const cellBounds = { min1: yMin, max1: yMax, min2: zMin, max2: zMax };
+              // Grid mode anchors its pattern to the exact material bounds at
+              // the cut (from a 2D slice); contour mode reads the slice itself
+              // in contourHolePositions, so it skips this.
+              const geometryBounds = useAdaptiveHoles
+                ? null
+                : this.sliceBoundsInCell(manifold, Manifold, CrossSection, cutPosition, 'x', cellBounds);
               if (!geometryBounds && !useAdaptiveHoles) {
                 console.log(`  X-axis section (${i}, ${y}, ${z}): No geometry found at cut plane`);
                 continue;
               }
+              if (geometryBounds) {
+                console.log(`  Actual geometry at cut: Y[${geometryBounds.min1.toFixed(1)}, ${geometryBounds.max1.toFixed(1)}] Z[${geometryBounds.min2.toFixed(1)}, ${geometryBounds.max2.toFixed(1)}]`);
+              }
 
-              // Geometry bounds for grid mode; contour mode falls back to the cell
-              // bounds since findGeometryBoundsAtCutPlane is unreliable on hollow shells.
-              const actualYMin = geometryBounds?.min1 ?? yMin;
-              const actualYMax = geometryBounds?.max1 ?? yMax;
-              const actualZMin = geometryBounds?.min2 ?? zMin;
-              const actualZMax = geometryBounds?.max2 ?? zMax;
-
-              console.log(`  Actual geometry at cut: Y[${actualYMin.toFixed(1)}, ${actualYMax.toFixed(1)}] Z[${actualZMin.toFixed(1)}, ${actualZMax.toFixed(1)}]`);
-
-              // Generate hole positions (fast bbox grid or contour-driven placement).
-              // Contour sampling reads the PRISTINE `manifold` (not `manifoldWithHoles`)
-              // so candidates land on the solid cross-section; the depth loop below
-              // re-validates against the live `manifoldWithHoles`.
-              const holeBounds = { min1: actualYMin, max1: actualYMax, min2: actualZMin, max2: actualZMax };
-              // Contour mode clips to the full grid CELL (this part's region), not the
-              // geometry-bounds estimate: findGeometryBoundsAtCutPlane under-reports a
-              // hollow shell's cross-section to a tiny box, which would clip away almost
-              // the entire seam. The slice supplies the real material within the cell.
-              const cellBounds = { min1: yMin, max1: yMax, min2: zMin, max2: zMax };
               const contour = useAdaptiveHoles
                 ? this.contourHolePositions(manifold, Manifold, CrossSection, cutPosition, 'x', cellBounds, spacing, holeRadius)
                 : null;
               const sectionRadius = contour ? contour.radius : holeRadius;
               const strategicPositions = (contour
                 ? contour.points
-                : this.gridHolePositions(holeBounds, spacing, edgeInset)
+                : this.gridHolePositions(geometryBounds!, spacing, edgeInset)
               ).map(p => ({ y: p.c1, z: p.c2, label: p.label }));
 
               // Test each strategic position
@@ -1368,13 +1227,6 @@ export class ManifoldSplitter {
 
                 const gridY = pos.y;
                 const gridZ = pos.z;
-
-                // Check if hole would break through model boundaries
-                const actualBounds = { min1: actualYMin, max1: actualYMax, min2: actualZMin, max2: actualZMax };
-                if (!useAdaptiveHoles && !this.isHoleSafe({ y: gridY, z: gridZ }, holeRadius, actualBounds, 'x')) {
-                  console.log(`    ✗ X-hole (${i},${y},${z}) ${pos.label}: Skipped (would break through model boundary)`);
-                  continue;
-                }
 
                 // Break-through guard + adaptive size. The dowel must keep
                 // material on both sides along the drill axis AND lateral
@@ -1386,7 +1238,7 @@ export class ManifoldSplitter {
                     .translate([0, 0, -len / 2])
                     .rotate([0, 90, 0])
                     .translate([cutPosition, gridY, gridZ]);
-                const fit = fitDowel(sectionRadius, placeX);
+                const fit = this.fitDowel(manifoldWithHoles, sectionRadius, placeX, { holeRadius, holeDepth });
                 if (fit) {
                   const dowel = placeX(fit.radius, 2 * fit.depth);
                   const newM = manifoldWithHoles.subtract(dowel);
@@ -1394,6 +1246,7 @@ export class ManifoldSplitter {
                   manifoldWithHoles = newM;
                   dowel.delete();
                   holesCreated++;
+                  drilledHoles.push({ axis: 'x', position: [cutPosition, gridY, gridZ], radius: fit.radius, depth: fit.depth });
                   console.log(`    ✓ X-hole (${i},${y},${z}) ${pos.label} at (${cutPosition.toFixed(1)}, ${gridY.toFixed(1)}, ${gridZ.toFixed(1)}): ${fit.depth.toFixed(1)}mm/side r=${fit.radius.toFixed(2)}`);
                 } else if (process.env.HOLE_DIAG) {
                   console.error(`HOLEDIAG_REJECT axis=x cut=${cutPosition.toFixed(1)} ${pos.label} c1=${gridY.toFixed(1)} c2=${gridZ.toFixed(1)} — too thin for a dowel`);
@@ -1431,47 +1284,27 @@ export class ManifoldSplitter {
               const zMin = zBoundaries[z];
               const zMax = zBoundaries[z + 1];
 
-              // Find actual geometry bounds at this cut plane within this section
-              console.log(`  Finding geometry bounds for Y-cut ${i} section (${x}, ${z})...`);
-              const geometryBounds = this.findGeometryBoundsAtCutPlane(
-                manifoldWithHoles,
-                Manifold,
-                cutPosition,
-                'y',
-                [xMin, xMax],
-                [zMin, zMax]
-              );
-
-              // Grid mode needs material bounds; contour mode does not (it reads the
-              // slice directly), so only grid mode skips an empty section here.
+              // Placement reads the pristine manifold; fitDowel validates
+              // against the live drilled solid (see X-loop note).
+              const cellBounds = { min1: xMin, max1: xMax, min2: zMin, max2: zMax };
+              const geometryBounds = useAdaptiveHoles
+                ? null
+                : this.sliceBoundsInCell(manifold, Manifold, CrossSection, cutPosition, 'y', cellBounds);
               if (!geometryBounds && !useAdaptiveHoles) {
                 console.log(`  Y-axis section (${x}, ${i}, ${z}): No geometry found at cut plane`);
                 continue;
               }
+              if (geometryBounds) {
+                console.log(`  Actual geometry at cut: X[${geometryBounds.min1.toFixed(1)}, ${geometryBounds.max1.toFixed(1)}] Z[${geometryBounds.min2.toFixed(1)}, ${geometryBounds.max2.toFixed(1)}]`);
+              }
 
-              // Geometry bounds for grid mode; contour mode falls back to cell bounds.
-              const actualXMin = geometryBounds?.min1 ?? xMin;
-              const actualXMax = geometryBounds?.max1 ?? xMax;
-              const actualZMin = geometryBounds?.min2 ?? zMin;
-              const actualZMax = geometryBounds?.max2 ?? zMax;
-
-              console.log(`  Actual geometry at cut: X[${actualXMin.toFixed(1)}, ${actualXMax.toFixed(1)}] Z[${actualZMin.toFixed(1)}, ${actualZMax.toFixed(1)}]`);
-
-              // Generate hole positions (fast bbox grid or contour-driven placement).
-              // Contour sampling reads the PRISTINE `manifold` (not `manifoldWithHoles`)
-              // so candidates land on the solid cross-section; the depth loop below
-              // re-validates against the live `manifoldWithHoles`.
-              const holeBounds = { min1: actualXMin, max1: actualXMax, min2: actualZMin, max2: actualZMax };
-              // Clip contour to the full grid CELL, not the under-reported geometry box
-              // (see X-loop note above).
-              const cellBounds = { min1: xMin, max1: xMax, min2: zMin, max2: zMax };
               const contour = useAdaptiveHoles
                 ? this.contourHolePositions(manifold, Manifold, CrossSection, cutPosition, 'y', cellBounds, spacing, holeRadius)
                 : null;
               const sectionRadius = contour ? contour.radius : holeRadius;
               const strategicPositions = (contour
                 ? contour.points
-                : this.gridHolePositions(holeBounds, spacing, edgeInset)
+                : this.gridHolePositions(geometryBounds!, spacing, edgeInset)
               ).map(p => ({ x: p.c1, z: p.c2, label: p.label }));
 
               // Test each strategic position
@@ -1481,20 +1314,13 @@ export class ManifoldSplitter {
                 const gridX = pos.x;
                 const gridZ = pos.z;
 
-                // Check if hole would break through model boundaries
-                const actualBounds = { min1: actualXMin, max1: actualXMax, min2: actualZMin, max2: actualZMax };
-                if (!useAdaptiveHoles && !this.isHoleSafe({ x: gridX, z: gridZ }, holeRadius, actualBounds, 'y')) {
-                  console.log(`    ✗ Y-hole (${x},${i},${z}) ${pos.label}: Skipped (would break through model boundary)`);
-                  continue;
-                }
-
                 // Break-through guard + adaptive size (see X-loop note).
                 const placeY = (rr: number, len: number) =>
                   Manifold.cylinder(len, rr, rr, 16)
                     .translate([0, 0, -len / 2])
                     .rotate([90, 0, 0])
                     .translate([gridX, cutPosition, gridZ]);
-                const fit = fitDowel(sectionRadius, placeY);
+                const fit = this.fitDowel(manifoldWithHoles, sectionRadius, placeY, { holeRadius, holeDepth });
                 if (fit) {
                   const dowel = placeY(fit.radius, 2 * fit.depth);
                   const newM = manifoldWithHoles.subtract(dowel);
@@ -1502,6 +1328,7 @@ export class ManifoldSplitter {
                   manifoldWithHoles = newM;
                   dowel.delete();
                   holesCreated++;
+                  drilledHoles.push({ axis: 'y', position: [gridX, cutPosition, gridZ], radius: fit.radius, depth: fit.depth });
                   console.log(`    ✓ Y-hole (${x},${i},${z}) ${pos.label} at (${gridX.toFixed(1)}, ${cutPosition.toFixed(1)}, ${gridZ.toFixed(1)}): ${fit.depth.toFixed(1)}mm/side r=${fit.radius.toFixed(2)}`);
                 } else if (process.env.HOLE_DIAG) {
                   console.error(`HOLEDIAG_REJECT axis=y cut=${cutPosition.toFixed(1)} ${pos.label} c1=${gridX.toFixed(1)} c2=${gridZ.toFixed(1)} — too thin for a dowel`);
@@ -1539,47 +1366,27 @@ export class ManifoldSplitter {
               const yMin = yBoundaries[y];
               const yMax = yBoundaries[y + 1];
 
-              // Find actual geometry bounds at this cut plane within this section
-              console.log(`  Finding geometry bounds for Z-cut ${i} section (${x}, ${y})...`);
-              const geometryBounds = this.findGeometryBoundsAtCutPlane(
-                manifoldWithHoles,
-                Manifold,
-                cutPosition,
-                'z',
-                [xMin, xMax],
-                [yMin, yMax]
-              );
-
-              // Grid mode needs material bounds; contour mode does not (it reads the
-              // slice directly), so only grid mode skips an empty section here.
+              // Placement reads the pristine manifold; fitDowel validates
+              // against the live drilled solid (see X-loop note).
+              const cellBounds = { min1: xMin, max1: xMax, min2: yMin, max2: yMax };
+              const geometryBounds = useAdaptiveHoles
+                ? null
+                : this.sliceBoundsInCell(manifold, Manifold, CrossSection, cutPosition, 'z', cellBounds);
               if (!geometryBounds && !useAdaptiveHoles) {
                 console.log(`  Z-axis section (${x}, ${y}, ${i}): No geometry found at cut plane`);
                 continue;
               }
+              if (geometryBounds) {
+                console.log(`  Actual geometry at cut: X[${geometryBounds.min1.toFixed(1)}, ${geometryBounds.max1.toFixed(1)}] Y[${geometryBounds.min2.toFixed(1)}, ${geometryBounds.max2.toFixed(1)}]`);
+              }
 
-              // Geometry bounds for grid mode; contour mode falls back to cell bounds.
-              const actualXMin = geometryBounds?.min1 ?? xMin;
-              const actualXMax = geometryBounds?.max1 ?? xMax;
-              const actualYMin = geometryBounds?.min2 ?? yMin;
-              const actualYMax = geometryBounds?.max2 ?? yMax;
-
-              console.log(`  Actual geometry at cut: X[${actualXMin.toFixed(1)}, ${actualXMax.toFixed(1)}] Y[${actualYMin.toFixed(1)}, ${actualYMax.toFixed(1)}]`);
-
-              // Generate hole positions (fast bbox grid or contour-driven placement).
-              // Contour sampling reads the PRISTINE `manifold` (not `manifoldWithHoles`)
-              // so candidates land on the solid cross-section; the depth loop below
-              // re-validates against the live `manifoldWithHoles`.
-              const holeBounds = { min1: actualXMin, max1: actualXMax, min2: actualYMin, max2: actualYMax };
-              // Clip contour to the full grid CELL, not the under-reported geometry box
-              // (see X-loop note above).
-              const cellBounds = { min1: xMin, max1: xMax, min2: yMin, max2: yMax };
               const contour = useAdaptiveHoles
                 ? this.contourHolePositions(manifold, Manifold, CrossSection, cutPosition, 'z', cellBounds, spacing, holeRadius)
                 : null;
               const sectionRadius = contour ? contour.radius : holeRadius;
               const strategicPositions = (contour
                 ? contour.points
-                : this.gridHolePositions(holeBounds, spacing, edgeInset)
+                : this.gridHolePositions(geometryBounds!, spacing, edgeInset)
               ).map(p => ({ x: p.c1, y: p.c2, label: p.label }));
 
               // Test each strategic position
@@ -1589,19 +1396,12 @@ export class ManifoldSplitter {
                 const gridX = pos.x;
                 const gridY = pos.y;
 
-                // Check if hole would break through model boundaries
-                const actualBounds = { min1: actualXMin, max1: actualXMax, min2: actualYMin, max2: actualYMax };
-                if (!useAdaptiveHoles && !this.isHoleSafe({ x: gridX, y: gridY }, holeRadius, actualBounds, 'z')) {
-                  console.log(`    ✗ Z-hole (${x},${y},${i}) ${pos.label}: Skipped (would break through model boundary)`);
-                  continue;
-                }
-
                 // Break-through guard + adaptive size (see X-loop note).
                 const placeZ = (rr: number, len: number) =>
                   Manifold.cylinder(len, rr, rr, 16)
                     .translate([0, 0, -len / 2])
                     .translate([gridX, gridY, cutPosition]);
-                const fit = fitDowel(sectionRadius, placeZ);
+                const fit = this.fitDowel(manifoldWithHoles, sectionRadius, placeZ, { holeRadius, holeDepth });
                 if (fit) {
                   const dowel = placeZ(fit.radius, 2 * fit.depth);
                   const newM = manifoldWithHoles.subtract(dowel);
@@ -1609,6 +1409,7 @@ export class ManifoldSplitter {
                   manifoldWithHoles = newM;
                   dowel.delete();
                   holesCreated++;
+                  drilledHoles.push({ axis: 'z', position: [gridX, gridY, cutPosition], radius: fit.radius, depth: fit.depth });
                   console.log(`    ✓ Z-hole (${x},${y},${i}) ${pos.label} at (${gridX.toFixed(1)}, ${gridY.toFixed(1)}, ${cutPosition.toFixed(1)}): ${fit.depth.toFixed(1)}mm/side r=${fit.radius.toFixed(2)}`);
                 } else if (process.env.HOLE_DIAG) {
                   console.error(`HOLEDIAG_REJECT axis=z cut=${cutPosition.toFixed(1)} ${pos.label} c1=${gridX.toFixed(1)} c2=${gridY.toFixed(1)} — too thin for a dowel`);
@@ -1748,7 +1549,8 @@ export class ManifoldSplitter {
           x: modelSize[0],
           y: modelSize[1],
           z: modelSize[2]
-        }
+        },
+        ...(options.alignmentHoles?.enabled ? { holes: drilledHoles } : {})
       };
 
     } catch (error) {
