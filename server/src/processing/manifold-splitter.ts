@@ -682,14 +682,28 @@ export class ManifoldSplitter {
       { r: holeRadius * 0.7, b: 0 },
       { r: floor, b: 0 },
     ];
+    // Attempts are ordered most-conservative first (full radius + full edge
+    // buffer). Don't greedily take the first that leaves ANY area: on a thin
+    // shell the full buffer erodes the section down to a sliver while a gentler
+    // erosion keeps a large usable region. Compare every attempt and pick the
+    // most-buffered one that still retains a healthy share of the material the
+    // gentlest erosion preserves — so thick walls keep the full safety buffer
+    // and thin walls fall back automatically instead of starving placement.
+    const eroded = attempts.map(a => {
+      const c = clipped.offset(-(a.r + a.b), 'Round').simplify();
+      return { r: a.r, c, area: c.area() };
+    });
+    clipped.delete();
+    const bestArea = Math.max(...eroded.map(e => e.area));
     let radius = holeRadius;
     let core: any = null;
-    for (const a of attempts) {
-      const c = clipped.offset(-(a.r + a.b), 'Round').simplify();
-      if (c.area() > 1e-6) { core = c; radius = a.r; break; }
-      c.delete();
+    if (bestArea > 1e-6) {
+      const target = bestArea * 0.5;
+      const pick = eroded.find(e => e.area >= target) ?? eroded.find(e => e.area > 1e-6)!;
+      core = pick.c;
+      radius = pick.r;
     }
-    clipped.delete();
+    for (const e of eroded) { if (e.c !== core) e.c.delete(); }
 
     if (!core) {
       if (process.env.HOLE_DIAG) {
@@ -1217,6 +1231,53 @@ export class ManifoldSplitter {
         // the pristine mesh, or the dowel would punch out of a too-thin part.
         const dowelMargin = 0.7;
         const embedThreshold = 0.96;
+        // Lateral clearance: probe a cylinder this much FATTER than the dowel.
+        // A dowel drilled along the cut axis sits in a curved wall; as the wall
+        // curves over the dowel's length the dowel can poke out through the wall
+        // FACE even when it is fully embedded along the axis (the poked sliver is
+        // a tiny volume fraction the thin axial probe misses). Requiring a fatter
+        // probe to stay embedded enforces real solid material all around the
+        // dowel over its whole length, catching this lateral break-out directly.
+        const lateralMargin = 0.5;
+        const radiusFloor = holeRadius * 0.45;
+        // For one candidate point, pick the LARGEST dowel radius (down to a floor)
+        // and deepest depth whose lateral-clearance probe (radius + lateralMargin)
+        // stays embedded in the pristine mesh. Thick walls keep the full-size
+        // dowel; thin/angled walls (e.g. a helmet brim) fall back to a smaller
+        // alignment hole instead of getting NONE — without ever breaking out,
+        // since the clearance margin is preserved at every radius. `place(r, len)`
+        // builds a cylinder oriented along the drill axis, centred on the cut
+        // point, so the same closure makes both the probe and the final dowel.
+        const fitDowel = (
+          sectionRadius: number,
+          place: (r: number, len: number) => any,
+        ): { radius: number; depth: number } | null => {
+          const radii = [sectionRadius, sectionRadius * 0.78, sectionRadius * 0.55, radiusFloor]
+            .filter((r, i, a) => r > 1e-3 && r <= sectionRadius && a.indexOf(r) === i);
+          const depths = [holeDepth, holeDepth * (2 / 3), holeDepth / 3];
+          // Cheap hopeless-check: the smallest, shallowest dowel is the easiest to
+          // embed, so if even it pokes out, nothing larger fits — skip the rest.
+          // (A fatter or longer probe can only embed the same or less.)
+          {
+            const probe = place(radii[radii.length - 1] + lateralMargin, 2 * (depths[depths.length - 1] + dowelMargin));
+            const inside = probe.intersect(manifold);
+            const ok = inside.volume() / probe.volume() >= embedThreshold;
+            inside.delete();
+            probe.delete();
+            if (!ok) return null;
+          }
+          for (const r of radii) {
+            for (const d of depths) {
+              const probe = place(r + lateralMargin, 2 * (d + dowelMargin));
+              const inside = probe.intersect(manifold);
+              const embedded = inside.volume() / probe.volume();
+              inside.delete();
+              probe.delete();
+              if (embedded >= embedThreshold) return { radius: r, depth: d };
+            }
+          }
+          return null;
+        };
         const spacing = options.alignmentHoles.spacing || 'normal';
         // Intensive material-following placement vs. the fast bounding-box grid.
         const useAdaptiveHoles = options.alignmentHoles.adaptivePlacement === true;
@@ -1315,41 +1376,26 @@ export class ManifoldSplitter {
                   continue;
                 }
 
-                // Break-through guard + adaptive depth. Each side of the cut must
-                // have >= holeDepth (+margin) of material along the drill axis, or
-                // the dowel would punch out of a too-thin part's far surface. Probe a
-                // cylinder that reaches `dowelMargin` PAST each dowel tip against the
-                // PRISTINE mesh and require it ~fully embedded. Try full depth first,
-                // then shorter dowels so thinner regions still get a (shallower) hole.
-                const perSideDepths = [holeDepth, holeDepth * (2 / 3), holeDepth / 3];
-                let kept = false;
-                for (const d of perSideDepths) {
-                  const probeLen = 2 * (d + dowelMargin);
-                  const probe = Manifold.cylinder(probeLen, sectionRadius, sectionRadius, 16)
-                    .translate([0, 0, -probeLen / 2])
+                // Break-through guard + adaptive size. The dowel must keep
+                // material on both sides along the drill axis AND lateral
+                // clearance all around, or it punches out a face. fitDowel picks
+                // the largest radius/deepest depth that stays embedded; thin
+                // walls take a smaller hole rather than none. See helper above.
+                const placeX = (rr: number, len: number) =>
+                  Manifold.cylinder(len, rr, rr, 16)
+                    .translate([0, 0, -len / 2])
                     .rotate([0, 90, 0])
                     .translate([cutPosition, gridY, gridZ]);
-                  const inside = probe.intersect(manifold);
-                  const embedded = inside.volume() / probe.volume();
-                  inside.delete();
-                  probe.delete();
-                  if (embedded >= embedThreshold) {
-                    const dowelLen = 2 * d;
-                    const dowel = Manifold.cylinder(dowelLen, sectionRadius, sectionRadius, 16)
-                      .translate([0, 0, -dowelLen / 2])
-                      .rotate([0, 90, 0])
-                      .translate([cutPosition, gridY, gridZ]);
-                    const newM = manifoldWithHoles.subtract(dowel);
-                    if (manifoldWithHoles !== manifold) manifoldWithHoles.delete();
-                    manifoldWithHoles = newM;
-                    dowel.delete();
-                    holesCreated++;
-                    kept = true;
-                    console.log(`    ✓ X-hole (${i},${y},${z}) ${pos.label} at (${cutPosition.toFixed(1)}, ${gridY.toFixed(1)}, ${gridZ.toFixed(1)}): ${d.toFixed(1)}mm/side r=${sectionRadius.toFixed(2)} (embed ${(embedded * 100).toFixed(0)}%)`);
-                    break;
-                  }
-                }
-                if (!kept && process.env.HOLE_DIAG) {
+                const fit = fitDowel(sectionRadius, placeX);
+                if (fit) {
+                  const dowel = placeX(fit.radius, 2 * fit.depth);
+                  const newM = manifoldWithHoles.subtract(dowel);
+                  if (manifoldWithHoles !== manifold) manifoldWithHoles.delete();
+                  manifoldWithHoles = newM;
+                  dowel.delete();
+                  holesCreated++;
+                  console.log(`    ✓ X-hole (${i},${y},${z}) ${pos.label} at (${cutPosition.toFixed(1)}, ${gridY.toFixed(1)}, ${gridZ.toFixed(1)}): ${fit.depth.toFixed(1)}mm/side r=${fit.radius.toFixed(2)}`);
+                } else if (process.env.HOLE_DIAG) {
                   console.error(`HOLEDIAG_REJECT axis=x cut=${cutPosition.toFixed(1)} ${pos.label} c1=${gridY.toFixed(1)} c2=${gridZ.toFixed(1)} — too thin for a dowel`);
                 }
               }
@@ -1442,37 +1488,23 @@ export class ManifoldSplitter {
                   continue;
                 }
 
-                // Break-through guard + adaptive depth (see X-loop note).
-                const perSideDepths = [holeDepth, holeDepth * (2 / 3), holeDepth / 3];
-                let kept = false;
-                for (const d of perSideDepths) {
-                  const probeLen = 2 * (d + dowelMargin);
-                  const probe = Manifold.cylinder(probeLen, sectionRadius, sectionRadius, 16)
-                    .translate([0, 0, -probeLen / 2])
+                // Break-through guard + adaptive size (see X-loop note).
+                const placeY = (rr: number, len: number) =>
+                  Manifold.cylinder(len, rr, rr, 16)
+                    .translate([0, 0, -len / 2])
                     .rotate([90, 0, 0])
                     .translate([gridX, cutPosition, gridZ]);
-                  const inside = probe.intersect(manifold);
-                  const embedded = inside.volume() / probe.volume();
-                  inside.delete();
-                  probe.delete();
-                  if (embedded >= embedThreshold) {
-                    const dowelLen = 2 * d;
-                    const dowel = Manifold.cylinder(dowelLen, sectionRadius, sectionRadius, 16)
-                      .translate([0, 0, -dowelLen / 2])
-                      .rotate([90, 0, 0])
-                      .translate([gridX, cutPosition, gridZ]);
-                    const newM = manifoldWithHoles.subtract(dowel);
-                    if (manifoldWithHoles !== manifold) manifoldWithHoles.delete();
-                    manifoldWithHoles = newM;
-                    dowel.delete();
-                    holesCreated++;
-                    kept = true;
-                    console.log(`    ✓ Y-hole (${x},${i},${z}) ${pos.label} at (${gridX.toFixed(1)}, ${cutPosition.toFixed(1)}, ${gridZ.toFixed(1)}): ${d.toFixed(1)}mm/side r=${sectionRadius.toFixed(2)} (embed ${(embedded * 100).toFixed(0)}%)`);
-                    break;
-                  }
-                }
-                if (!kept && process.env.HOLE_DIAG) {
-                  console.error(`HOLEDIAG_REJECT axis=y cut=${cutPosition.toFixed(1)} ${pos.label} c1=${gridX.toFixed(1)} c2=${gridZ.toFixed(1)} — no depth fit`);
+                const fit = fitDowel(sectionRadius, placeY);
+                if (fit) {
+                  const dowel = placeY(fit.radius, 2 * fit.depth);
+                  const newM = manifoldWithHoles.subtract(dowel);
+                  if (manifoldWithHoles !== manifold) manifoldWithHoles.delete();
+                  manifoldWithHoles = newM;
+                  dowel.delete();
+                  holesCreated++;
+                  console.log(`    ✓ Y-hole (${x},${i},${z}) ${pos.label} at (${gridX.toFixed(1)}, ${cutPosition.toFixed(1)}, ${gridZ.toFixed(1)}): ${fit.depth.toFixed(1)}mm/side r=${fit.radius.toFixed(2)}`);
+                } else if (process.env.HOLE_DIAG) {
+                  console.error(`HOLEDIAG_REJECT axis=y cut=${cutPosition.toFixed(1)} ${pos.label} c1=${gridX.toFixed(1)} c2=${gridZ.toFixed(1)} — too thin for a dowel`);
                 }
               }
 
@@ -1564,35 +1596,22 @@ export class ManifoldSplitter {
                   continue;
                 }
 
-                // Break-through guard + adaptive depth (see X-loop note).
-                const perSideDepths = [holeDepth, holeDepth * (2 / 3), holeDepth / 3];
-                let kept = false;
-                for (const d of perSideDepths) {
-                  const probeLen = 2 * (d + dowelMargin);
-                  const probe = Manifold.cylinder(probeLen, sectionRadius, sectionRadius, 16)
-                    .translate([0, 0, -probeLen / 2])
+                // Break-through guard + adaptive size (see X-loop note).
+                const placeZ = (rr: number, len: number) =>
+                  Manifold.cylinder(len, rr, rr, 16)
+                    .translate([0, 0, -len / 2])
                     .translate([gridX, gridY, cutPosition]);
-                  const inside = probe.intersect(manifold);
-                  const embedded = inside.volume() / probe.volume();
-                  inside.delete();
-                  probe.delete();
-                  if (embedded >= embedThreshold) {
-                    const dowelLen = 2 * d;
-                    const dowel = Manifold.cylinder(dowelLen, sectionRadius, sectionRadius, 16)
-                      .translate([0, 0, -dowelLen / 2])
-                      .translate([gridX, gridY, cutPosition]);
-                    const newM = manifoldWithHoles.subtract(dowel);
-                    if (manifoldWithHoles !== manifold) manifoldWithHoles.delete();
-                    manifoldWithHoles = newM;
-                    dowel.delete();
-                    holesCreated++;
-                    kept = true;
-                    console.log(`    ✓ Z-hole (${x},${y},${i}) ${pos.label} at (${gridX.toFixed(1)}, ${gridY.toFixed(1)}, ${cutPosition.toFixed(1)}): ${d.toFixed(1)}mm/side r=${sectionRadius.toFixed(2)} (embed ${(embedded * 100).toFixed(0)}%)`);
-                    break;
-                  }
-                }
-                if (!kept && process.env.HOLE_DIAG) {
-                  console.error(`HOLEDIAG_REJECT axis=z cut=${cutPosition.toFixed(1)} ${pos.label} c1=${gridX.toFixed(1)} c2=${gridY.toFixed(1)} — no depth fit`);
+                const fit = fitDowel(sectionRadius, placeZ);
+                if (fit) {
+                  const dowel = placeZ(fit.radius, 2 * fit.depth);
+                  const newM = manifoldWithHoles.subtract(dowel);
+                  if (manifoldWithHoles !== manifold) manifoldWithHoles.delete();
+                  manifoldWithHoles = newM;
+                  dowel.delete();
+                  holesCreated++;
+                  console.log(`    ✓ Z-hole (${x},${y},${i}) ${pos.label} at (${gridX.toFixed(1)}, ${gridY.toFixed(1)}, ${cutPosition.toFixed(1)}): ${fit.depth.toFixed(1)}mm/side r=${fit.radius.toFixed(2)}`);
+                } else if (process.env.HOLE_DIAG) {
+                  console.error(`HOLEDIAG_REJECT axis=z cut=${cutPosition.toFixed(1)} ${pos.label} c1=${gridX.toFixed(1)} c2=${gridY.toFixed(1)} — too thin for a dowel`);
                 }
               }
 
