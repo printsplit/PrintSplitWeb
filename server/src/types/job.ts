@@ -38,8 +38,12 @@ export interface ProcessingJobResult {
     y: number;
     z: number;
   };
-  // Alignment holes actually drilled (real size may be smaller than requested
-  // where walls are thin — size dowel pins from this, not the request).
+  // Interior cut planes actually used (offsets from the model's min bound);
+  // balanced cutting may slide a cut to avoid a thin sliver part.
+  cutPositions?: { x: number[]; y: number[]; z: number[] };
+  // Alignment holes actually drilled. Radius always equals the requested
+  // diameter/2 (too-thin walls get no hole instead of an undersized one);
+  // depth can be shallower than requested on thin parts.
   holes?: Array<{
     axis: 'x' | 'y' | 'z';
     position: [number, number, number];

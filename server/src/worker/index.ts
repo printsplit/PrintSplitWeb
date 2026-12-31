@@ -4,6 +4,7 @@ import { getStorageClient } from '../storage/minio-client';
 import { ManifoldSplitter } from '../processing/manifold-splitter';
 import * as path from 'path';
 import * as fs from 'fs/promises';
+import { createWriteStream } from 'fs';
 import * as os from 'os';
 import archiver from 'archiver';
 
@@ -172,6 +173,7 @@ processingQueue.process(CONCURRENCY, async (job) => {
       parts: uploadedParts,
       total_parts: result.total_parts,
       sections: result.sections,
+      cutPositions: result.cutPositions,
       original_dimensions: result.original_dimensions,
       holes: result.holes,
       downloadAllUrl,
@@ -187,7 +189,9 @@ processingQueue.process(CONCURRENCY, async (job) => {
     // Clean up on error
     try {
       await fs.rm(workDir, { recursive: true, force: true });
-    } catch {}
+    } catch {
+      // Best-effort cleanup; the original error is rethrown below.
+    }
 
     throw error;
   }
@@ -275,7 +279,9 @@ repairQueue.process(CONCURRENCY, async (job) => {
     console.error(`❌ Repair job ${data.jobId} failed:`, error);
     try {
       await fs.rm(workDir, { recursive: true, force: true });
-    } catch {}
+    } catch {
+      // Best-effort cleanup; the original error is rethrown below.
+    }
     throw error;
   }
 });
@@ -283,7 +289,7 @@ repairQueue.process(CONCURRENCY, async (job) => {
 // Helper function to create ZIP archive
 async function createZipArchive(filePaths: string[], outputPath: string): Promise<void> {
   return new Promise((resolve, reject) => {
-    const output = require('fs').createWriteStream(outputPath);
+    const output = createWriteStream(outputPath);
     const archive = archiver('zip', { zlib: { level: 9 } });
 
     output.on('close', () => resolve());

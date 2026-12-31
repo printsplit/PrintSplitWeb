@@ -38,3 +38,59 @@ export function isValidPartName(name: unknown): name is string {
 export function isValidDimension(value: unknown): value is number {
   return typeof value === 'number' && isFinite(value) && value > 0;
 }
+
+/**
+ * Alignment-hole limits. These mirror the client's input bounds in
+ * client/src/components/DimensionControls.tsx (diameter min 1 / max 5,
+ * depth min 1 / max 10) — keep the two in sync. Out-of-range values are
+ * rejected rather than clamped: silently drilling a different hole size than
+ * requested would produce parts the user's dowels don't fit.
+ */
+export const ALIGNMENT_HOLE_LIMITS = {
+  diameter: { min: 1, max: 5 },
+  depth: { min: 1, max: 10 },
+} as const;
+
+const HOLE_SPACINGS = ['sparse', 'normal', 'dense'];
+
+function isFiniteNumberInRange(value: unknown, min: number, max: number): value is number {
+  return typeof value === 'number' && isFinite(value) && value >= min && value <= max;
+}
+
+/**
+ * Validate the optional `alignmentHoles` option of POST /api/process.
+ * Returns an error message, or null when the value is acceptable.
+ *
+ * Omitted (undefined/null) is fine — the route substitutes disabled defaults.
+ * When `enabled` is false the remaining fields are never used by the worker,
+ * so they are not range-checked (the client always sends its current values,
+ * even when holes are switched off).
+ */
+export function validateAlignmentHoles(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    return 'alignmentHoles must be an object';
+  }
+  const holes = value as Record<string, unknown>;
+
+  if (typeof holes.enabled !== 'boolean') {
+    return 'alignmentHoles.enabled must be a boolean';
+  }
+  if (!holes.enabled) return null;
+
+  const { diameter, depth } = ALIGNMENT_HOLE_LIMITS;
+  if (!isFiniteNumberInRange(holes.diameter, diameter.min, diameter.max)) {
+    return `alignmentHoles.diameter must be a number between ${diameter.min} and ${diameter.max} mm`;
+  }
+  if (!isFiniteNumberInRange(holes.depth, depth.min, depth.max)) {
+    return `alignmentHoles.depth must be a number between ${depth.min} and ${depth.max} mm`;
+  }
+  // spacing is optional in ProcessingJobData; the worker defaults it to 'normal'.
+  if (holes.spacing !== undefined && !HOLE_SPACINGS.includes(holes.spacing as string)) {
+    return `alignmentHoles.spacing must be one of: ${HOLE_SPACINGS.join(', ')}`;
+  }
+  if (holes.adaptivePlacement !== undefined && typeof holes.adaptivePlacement !== 'boolean') {
+    return 'alignmentHoles.adaptivePlacement must be a boolean';
+  }
+  return null;
+}

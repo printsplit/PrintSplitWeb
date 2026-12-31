@@ -42,6 +42,24 @@ export interface JobStatus {
       section: [number, number, number];
     }>;
     total_parts?: number;
+    sections?: {
+      x: number;
+      y: number;
+      z: number;
+    };
+    // Interior cut planes the server actually used, as mm offsets from the
+    // model's min bound. Balanced cutting can slide a cut off the nominal
+    // grid to avoid a thin sliver part.
+    cutPositions?: { x: number[]; y: number[]; z: number[] };
+    // Alignment holes actually drilled. Radius always equals the requested
+    // diameter/2 (too-thin walls get no hole instead of an undersized one);
+    // depth can be shallower than requested on thin parts.
+    holes?: Array<{
+      axis: 'x' | 'y' | 'z';
+      position: [number, number, number];
+      radius: number;
+      depth: number;
+    }>;
     downloadAllUrl?: string;
     // Repair job fields
     repairedFileUrl?: string;

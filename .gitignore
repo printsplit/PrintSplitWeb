@@ -27,3 +27,9 @@ Thumbs.db # Windows
 
 *.stl
 out/
+
+
+
+# Local runtime data, scratch files and test models
+/data/
+*.STL

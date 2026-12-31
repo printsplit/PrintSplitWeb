@@ -48,6 +48,9 @@ interface STLPreviewProps {
   balancedCutting?: boolean;
   processingResult?: ProcessingResult | null;
   splitPositions?: SplitPositions | null;
+  // Cuts the server actually made for the current uniform settings (mm
+  // offsets from the model's min bound); overrides the nominal grid.
+  actualCuts?: SplitPositions | null;
   onSplitPositionsChange?: (positions: SplitPositions) => void;
 }
 
@@ -67,7 +70,7 @@ interface ModelInfo {
   originalSize: THREE.Vector3;
 }
 
-const STLPreview: React.FC<STLPreviewProps> = ({ file, dimensions, balancedCutting = true, processingResult, splitPositions, onSplitPositionsChange }) => {
+const STLPreview: React.FC<STLPreviewProps> = ({ file, dimensions, balancedCutting = true, processingResult, splitPositions, actualCuts, onSplitPositionsChange }) => {
   const mountRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -489,7 +492,7 @@ const STLPreview: React.FC<STLPreviewProps> = ({ file, dimensions, balancedCutti
     return () => {
       cancelled = true;
     };
-  }, [file, dimensions, balancedCutting, viewMode, processingResult, sceneReady, splitPositions]);
+  }, [file, dimensions, balancedCutting, viewMode, processingResult, sceneReady, splitPositions, actualCuts]);
 
   const loadSTLFile = async (source: File | string): Promise<{ geometry: THREE.BufferGeometry; originalSize: THREE.Vector3 }> => {
     console.log('Reading STL file:', source instanceof File ? source.name : source);
@@ -722,6 +725,12 @@ const STLPreview: React.FC<STLPreviewProps> = ({ file, dimensions, balancedCutti
       xCuts = splitPositions.x.map(mm => min.x + mm * scaleFactorApprox);
       yCuts = splitPositions.y.map(mm => min.y + mm * scaleFactorApprox);
       zCuts = splitPositions.z.map(mm => min.z + mm * scaleFactorApprox);
+    } else if (actualCuts) {
+      // A job has run with these settings: show the cuts the server really
+      // made, which can differ from the nominal grid (sliver avoidance).
+      xCuts = actualCuts.x.map(mm => min.x + mm * scaleFactorApprox);
+      yCuts = actualCuts.y.map(mm => min.y + mm * scaleFactorApprox);
+      zCuts = actualCuts.z.map(mm => min.z + mm * scaleFactorApprox);
     } else {
       // Uniform mode: compute from dimensions, mirroring the server's
       // calculateBalancedSplit so the preview grid matches the actual cuts.

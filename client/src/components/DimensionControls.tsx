@@ -206,6 +206,9 @@ const DimensionControls: React.FC<DimensionControlsProps> = ({
                 type="number"
                 value={alignmentHoles.diameter}
                 onChange={(e) => onAlignmentHolesChange({ ...alignmentHoles, diameter: parseFloat(e.target.value) || 1.8 })}
+                // min/max don't stop typed values; the server rejects anything
+                // outside 1-5mm, so clamp once the user leaves the field.
+                onBlur={() => onAlignmentHolesChange({ ...alignmentHoles, diameter: Math.min(5, Math.max(1, alignmentHoles.diameter)) })}
                 min="1"
                 max="5"
                 step="0.1"
@@ -219,6 +222,8 @@ const DimensionControls: React.FC<DimensionControlsProps> = ({
                 type="number"
                 value={alignmentHoles.depth}
                 onChange={(e) => onAlignmentHolesChange({ ...alignmentHoles, depth: parseFloat(e.target.value) || 3 })}
+                // Server rejects depths outside 1-10mm (see diameter note).
+                onBlur={() => onAlignmentHolesChange({ ...alignmentHoles, depth: Math.min(10, Math.max(1, alignmentHoles.depth)) })}
                 min="1"
                 max="10"
                 step="0.5"

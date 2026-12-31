@@ -2,9 +2,14 @@ version: '3.8'
 
 services:
   # MinIO - S3-compatible object storage
+  # MinIO no longer publishes images to Docker Hub or Quay (minio/minio and
+  # minio/mc are gone), so this uses Chainguard's build of the same server.
+  # That image runs as a non-root user by default; run as root like the old
+  # image did so it can read data already written to ./data/minio.
   minio:
-    image: minio/minio:latest
+    image: cgr.dev/chainguard/minio:latest
     container_name: printsplit-minio
+    user: "0:0"
     ports:
       - "9000:9000"   # API
       - "9001:9001"   # Console UI
@@ -15,7 +20,8 @@ services:
       - ./data/minio:/data
     command: server /data --console-address ":9001"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      # No curl in this image; the bundled mc client probes the health endpoint.
+      test: ["CMD", "mc", "ready", "local"]
       interval: 30s
       timeout: 20s
       retries: 3
@@ -129,8 +135,10 @@ services:
       - printsplit-network
 
   # MinIO Client - One-time bucket initialization
+  # Uses the server image because it bundles both mc and a shell (the
+  # standalone Chainguard minio-client image has no shell for this script).
   minio-init:
-    image: minio/mc:latest
+    image: cgr.dev/chainguard/minio:latest
     container_name: printsplit-minio-init
     depends_on:
       minio:
