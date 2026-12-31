@@ -10,7 +10,8 @@
     "worker": "node dist/worker/index.js",
     "worker:dev": "NODE_ENV=development tsx watch src/worker/index.ts",
     "lint": "eslint src --ext .ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsx test/validation.test.mts && tsx test/polygon-utils.test.mts && tsx test/manifold-splitter.test.mts"
   },
   "keywords": [
     "stl",

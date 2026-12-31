@@ -2,7 +2,7 @@ import express from 'express';
 import { v4 as uuidv4 } from 'uuid';
 import { addProcessingJob } from '../../worker/queue';
 import { ProcessingJobData } from '../../types/job';
-import { isValidFileId, isValidDimension } from '../validation';
+import { isValidFileId, isValidDimension, validateAlignmentHoles } from '../validation';
 
 const router = express.Router();
 
@@ -25,6 +25,11 @@ router.post('/', async (req, res) => {
 
     if (!isValidDimension(dimensions.x) || !isValidDimension(dimensions.y) || !isValidDimension(dimensions.z)) {
       return res.status(400).json({ error: 'Dimensions x, y, and z must be positive numbers' });
+    }
+
+    const alignmentHolesError = validateAlignmentHoles(alignmentHoles);
+    if (alignmentHolesError) {
+      return res.status(400).json({ error: alignmentHolesError });
     }
 
     // Validate splitPositions if provided

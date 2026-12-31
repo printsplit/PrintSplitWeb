@@ -36,7 +36,20 @@ export interface ProcessingResult {
     y: number;
     z: number;
   };
+  // Interior cut planes actually used, as offsets from the model's min bound.
+  // With balanced cutting these can differ from the nominal grid: a cut that
+  // would shave a thin sliver off a separate feature is slid aside.
+  cutPositions?: { x: number[]; y: number[]; z: number[] };
   original_dimensions?: any;
+  // Alignment holes actually drilled. Radius always equals the requested
+  // diameter/2 (walls too thin for it get NO hole rather than an undersized
+  // one); depth can be shallower than requested on thin parts.
+  holes?: Array<{
+    axis: 'x' | 'y' | 'z';
+    position: [number, number, number];
+    radius: number;
+    depth: number;
+  }>;
   error?: string;
 }
 

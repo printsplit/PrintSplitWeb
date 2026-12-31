@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import FileUpload from '../components/FileUpload';
 import DimensionControls from '../components/DimensionControls';
 import STLPreview from '../components/STLPreview';
@@ -40,6 +40,18 @@ interface ProcessingResult {
     y: number;
     z: number;
   };
+  holes?: Array<{
+    axis: 'x' | 'y' | 'z';
+    position: [number, number, number];
+    radius: number;
+    depth: number;
+  }>;
+  // Per-side hole depth submitted with this job (not the live control value).
+  requestedHoleDepth?: number;
+  // Cut planes the server actually used (mm offsets from the model's min
+  // bound), plus the uniform-mode settings they were computed for.
+  cutPositions?: { x: number[]; y: number[]; z: number[] };
+  cutSettings?: { dimensions: Dimensions; balancedCutting: boolean };
   error?: string;
 }
 
@@ -136,10 +148,27 @@ export function HomePage() {
     saveSettings();
   }, [dimensions, balancedCutting, alignmentHoles, splitMode, splitPositions]);
 
+  // After a job, draw the preview grid at the cuts the server actually made
+  // (it may slide a cut to avoid a sliver part). Only while the uniform-mode
+  // controls still match that job; otherwise the preview goes back to the
+  // nominal grid for the new settings.
+  const actualCuts = useMemo(() => {
+    const cs = lastResult?.cutSettings;
+    if (!lastResult?.cutPositions || !cs || splitMode !== 'uniform') return null;
+    const d = debouncedDimensions;
+    const same = cs.balancedCutting === balancedCutting &&
+      cs.dimensions.x === d.x && cs.dimensions.y === d.y && cs.dimensions.z === d.z;
+    return same ? lastResult.cutPositions : null;
+  }, [lastResult, splitMode, debouncedDimensions, balancedCutting]);
+
   const handleFileSelect = async (file: File) => {
     setSelectedFile(file);
     setMeshValidation(null);
     setLastResult(null);
+    // Manual cut positions were placed against the previous model's geometry;
+    // carrying them over puts cuts (and alignment holes) at meaningless planes.
+    setSplitMode('uniform');
+    setSplitPositions(null);
     setValidating(true);
     try {
       const validation = await validateSTLMesh(file);
@@ -203,6 +232,14 @@ export function HomePage() {
 
       // Step 2: Start processing
       setProcessing(prev => ({ ...prev, progress: 20, status: 'Starting processing...' }));
+      // Snapshot the depth submitted with this job: the controls may change
+      // before it completes, and the result must be judged against this value.
+      const requestedHoleDepth = alignmentHoles.enabled ? alignmentHoles.depth : undefined;
+      // Same for the cut settings: the preview only draws the server's real
+      // cuts while the controls still match what this job was run with.
+      const cutSettings = splitMode === 'uniform'
+        ? { dimensions: { ...dimensions }, balancedCutting }
+        : undefined;
       const { jobId } = await api.processSTL({
         fileId,
         fileName,
@@ -231,6 +268,11 @@ export function HomePage() {
           success: true,
           parts: result.parts,
           total_parts: result.total_parts,
+          sections: result.sections,
+          holes: result.holes,
+          requestedHoleDepth,
+          cutPositions: result.cutPositions,
+          cutSettings,
         });
 
         setProcessing({
@@ -307,6 +349,7 @@ export function HomePage() {
             balancedCutting={balancedCutting}
             processingResult={lastResult}
             splitPositions={splitPositions}
+            actualCuts={actualCuts}
             onSplitPositionsChange={handleSplitPositionsChange}
           />
         </div>

@@ -21,6 +21,14 @@ interface ProcessingResult {
     y: number;
     z: number;
   };
+  holes?: Array<{
+    axis: 'x' | 'y' | 'z';
+    position: [number, number, number];
+    radius: number;
+    depth: number;
+  }>;
+  // Per-side hole depth submitted with this job (not the live control value).
+  requestedHoleDepth?: number;
   error?: string;
 }
 
@@ -192,6 +200,51 @@ const ProcessingControls: React.FC<ProcessingControlsProps> = ({
               Grid: {lastResult.sections.x} × {lastResult.sections.y} × {lastResult.sections.z}
             </div>
           )}
+          {lastResult.holes && (() => {
+            const holes = lastResult.holes;
+            const s = lastResult.sections;
+            const wasCut = (s ? s.x * s.y * s.z > 1 : (lastResult.total_parts ?? 1) > 1);
+            if (holes.length === 0) {
+              // No cuts means no seams — nothing to align, so no warning.
+              if (!wasCut) {
+                return (
+                  <div style={{ fontSize: '0.8rem', color: '#999', marginBottom: '12px' }}>
+                    Model fits in one piece — no cuts, so no alignment holes are needed.
+                  </div>
+                );
+              }
+              return (
+                <div style={{ fontSize: '0.8rem', color: '#d6a56b', marginBottom: '12px' }}>
+                  ⚠ No alignment holes fit — walls at the cut planes are too thin for the requested dowel.
+                </div>
+              );
+            }
+            // Holes are never narrower than the requested diameter; on thin
+            // parts they can be shallower than the requested depth.
+            // Compare against the depth submitted with this job; older results
+            // without it fall back to the deepest hole actually drilled.
+            const dia = holes[0].radius * 2;
+            const refDepth = lastResult.requestedHoleDepth ?? Math.max(...holes.map(h => h.depth));
+            const shallowHoles = holes.filter(h => h.depth < refDepth - 1e-3);
+            // Group shallow holes by depth (rounded to 0.01mm), deepest first.
+            const byDepth = new Map<number, number>();
+            for (const h of shallowHoles) {
+              const d = Math.round(h.depth * 100) / 100;
+              byDepth.set(d, (byDepth.get(d) ?? 0) + 1);
+            }
+            const groups = [...byDepth.entries()].sort((a, b) => b[0] - a[0]);
+            return (
+              <div style={{ fontSize: '0.8rem', color: '#999', marginBottom: '12px' }}>
+                {holes.length} alignment hole(s), ⌀{dia.toFixed(2)}mm
+                {shallowHoles.length > 0 && (
+                  <div style={{ color: '#d6a56b', marginTop: '4px' }}>
+                    ⚠ {shallowHoles.length === holes.length ? 'All' : `${shallowHoles.length} of ${holes.length}`} hole(s) shallower than the requested {refDepth.toFixed(1)}mm:{' '}
+                    {groups.map(([d, n]) => `${n} at ${d.toFixed(1)}mm (pin ≈${(d * 2).toFixed(1)}mm)`).join(', ')}.
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           <button
             className="process-button"

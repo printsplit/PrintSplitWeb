@@ -126,7 +126,7 @@ router.get('/jobs', authenticateAdmin, async (req, res) => {
       case 'delayed':
         jobs = await processingQueue.getDelayed(0, limitNum - 1);
         break;
-      default:
+      default: {
         // Get a mix of all states
         const [waiting, active, completed, failed] = await Promise.all([
           processingQueue.getWaiting(0, 9),
@@ -135,6 +135,7 @@ router.get('/jobs', authenticateAdmin, async (req, res) => {
           processingQueue.getFailed(0, 9),
         ]);
         jobs = [...waiting, ...active, ...completed, ...failed];
+      }
     }
 
     // Format job data
